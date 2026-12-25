@@ -22,6 +22,8 @@ extern "C"
 #if CUTTER_COMP_ENABLE
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "cutter_comp.h"
 
@@ -32,12 +34,41 @@ extern "C"
 
     static bool cc_mc_is_active(void);
 
+    extern void gc_output_message(void *message); // gcode.c, not declared in a header
+
+// Programmed moves that can be waiting in the core: one waiting for its next junction, the deferred events and
+// the lookahead buffer. Two more for the move being added and for one that is about to be released.
+#if CC_ENABLE_LOOKAHEAD
+#define CC_SOURCE_CAP (3 + CC_PENDING_EVENT_CAP + CC_LOOKAHEAD_CAP)
+#else
+#define CC_SOURCE_CAP (3 + CC_PENDING_EVENT_CAP)
+#endif
+
+    // What the core does not know about a programmed move: its plan data and the targets of the other axes.
+    typedef struct
+    {
+        uint8_t id;
+        plan_line_data_t plan_data; // Owns the output commands and message until they are passed on.
+        float target[N_AXIS];
+    } cc_source_t;
+
+    static cc_source_t cc_sources[CC_SOURCE_CAP]; // In programmed order.
+    static uint_fast8_t cc_n_sources = 0;
+    static uint8_t cc_last_source_id = 0;
+    static volatile bool cc_sources_discard = false; // Set on reset, which may happen in an interrupt context.
+    static struct
+    {
+        output_command_t *output_commands;
+        char *message;
+    } cc_carry = {0}; // To be passed on with the next move.
+
     static plan_line_data_t cc_mc_active_plan_data = {0};
     static bool cc_mc_have_plan_data = false;
     static bool cc_mc_active = false;
     static volatile bool cc_mc_pause_after_next_motion = false;
     static volatile bool cc_mc_output_paused = false;
     static float cc_mc_input_pos[N_AXIS] = {0};
+    static float cc_mc_output_pos[N_AXIS] = {0}; // End of the last move passed on.
     static comp_side cc_mc_saved_comp_side = CC_COMP_OFF;
     static comp_mode cc_mc_saved_comp_mode = CC_CM_NONE;
     static bool cc_mc_saved_state_valid = false;
@@ -152,7 +183,203 @@ extern "C"
         cc_mc_output_paused = false;
 
         for (int i = 0; i < N_AXIS; ++i)
-            cc_mc_input_pos[i] = pos ? pos[i] : 0.0f;
+            cc_mc_input_pos[i] = cc_mc_output_pos[i] = pos ? pos[i] : 0.0f;
+    }
+
+    static inline bool cc_is_aux_axis(uint_fast8_t idx)
+    {
+        return idx != plane.axis_0 && idx != plane.axis_1 && idx != plane.axis_linear;
+    }
+
+    // Returns the two lists joined, first commands first.
+    static output_command_t *cc_join_commands(output_command_t *first, output_command_t *second)
+    {
+        output_command_t *cmd = first;
+
+        if (first == NULL)
+            return second;
+
+        while (cmd->next)
+            cmd = cmd->next;
+        cmd->next = second;
+
+        return first;
+    }
+
+    // Returns the message to keep. If there are two then the first is output now.
+    static char *cc_join_message(char *first, char *second)
+    {
+        if (first && second)
+            gc_output_message(first);
+
+        return second ? second : first;
+    }
+
+    static void cc_carry_add(plan_line_data_t *pl_data)
+    {
+        cc_carry.output_commands = cc_join_commands(cc_carry.output_commands, (output_command_t *)pl_data->output_commands);
+        cc_carry.message = cc_join_message(cc_carry.message, pl_data->message);
+        pl_data->output_commands = NULL;
+        pl_data->message = NULL;
+    }
+
+    static void cc_carry_take(plan_line_data_t *pl_data)
+    {
+        pl_data->output_commands = cc_join_commands(cc_carry.output_commands, (output_command_t *)pl_data->output_commands);
+        pl_data->message = cc_join_message(cc_carry.message, pl_data->message);
+        cc_carry.output_commands = NULL;
+        cc_carry.message = NULL;
+    }
+
+    static void cc_sources_remove(uint_fast8_t idx)
+    {
+        cc_n_sources--;
+        memmove(&cc_sources[idx], &cc_sources[idx + 1], (cc_n_sources - idx) * sizeof(cc_source_t));
+    }
+
+    // Frees everything still held after a reset.
+    static void cc_sources_check_discard(void)
+    {
+        if (!cc_sources_discard)
+            return;
+
+        cc_sources_discard = false;
+
+        while (cc_n_sources)
+        {
+            cc_carry_add(&cc_sources[0].plan_data);
+            cc_sources_remove(0);
+        }
+
+        cc_carry.output_commands = gc_clear_output_commands(cc_carry.output_commands);
+        if (cc_carry.message)
+        {
+            free(cc_carry.message);
+            cc_carry.message = NULL;
+        }
+    }
+
+    // Keeps the data for a programmed move, and takes over its output commands and message.
+    // Returns 0 if there is no room.
+    static uint8_t cc_source_add(const float *target, plan_line_data_t *pl_data)
+    {
+        // The core may have dropped moves, hand what they carried on to the move following.
+        for (uint_fast8_t i = 0; i < cc_n_sources;)
+        {
+            if (cc_api_source_is_held(cc_sources[i].id))
+                i++;
+            else
+            {
+                plan_line_data_t *next = i + 1 < cc_n_sources ? &cc_sources[i + 1].plan_data : pl_data;
+                next->output_commands = cc_join_commands((output_command_t *)cc_sources[i].plan_data.output_commands,
+                                                         (output_command_t *)next->output_commands);
+                next->message = cc_join_message(cc_sources[i].plan_data.message, next->message);
+                cc_sources_remove(i);
+            }
+        }
+
+        if (cc_n_sources == CC_SOURCE_CAP)
+            return 0;
+
+        if (++cc_last_source_id == 0)
+            cc_last_source_id = 1;
+
+        cc_source_t *source = &cc_sources[cc_n_sources++];
+        source->id = cc_last_source_id;
+        source->plan_data = *pl_data;
+        memcpy(source->target, target, sizeof(source->target));
+
+        pl_data->output_commands = NULL;
+        pl_data->message = NULL;
+
+        if (!cc_mc_have_plan_data)
+        {
+            cc_mc_active_plan_data = *pl_data;
+            cc_mc_have_plan_data = true;
+        }
+
+        return source->id;
+    }
+
+    // Makes the data for the programmed move the active one. Moves inserted at corners, which have no
+    // source, are run with the data for the move before them.
+    static const cc_source_t *cc_source_activate(uint8_t id)
+    {
+        uint_fast8_t idx = 0;
+
+        if (id == 0)
+            return NULL;
+
+        while (idx < cc_n_sources && cc_sources[idx].id != id)
+            idx++;
+
+        if (idx == cc_n_sources)
+            return NULL;
+
+        // Moves before this one were dropped by the core, or are completed.
+        while (idx--)
+        {
+            cc_carry_add(&cc_sources[0].plan_data);
+            cc_sources_remove(0);
+        }
+
+        cc_carry_add(&cc_sources[0].plan_data);
+        cc_mc_active_plan_data = cc_sources[0].plan_data;
+        cc_mc_have_plan_data = true;
+
+        return &cc_sources[0];
+    }
+
+    static status_code_t cc_output_line(float *target, plan_line_data_t *pl_data)
+    {
+        cc_carry_take(pl_data);
+        status_code_t status = core_mc_line(target, pl_data);
+        cc_carry_add(pl_data); // Not taken if there was no motion.
+        memcpy(cc_mc_output_pos, target, sizeof(cc_mc_output_pos));
+
+        return status;
+    }
+
+    // Call when the core has output all its moves.
+    static void cc_sources_finish(bool ok)
+    {
+        while (cc_n_sources)
+        {
+            cc_carry_add(&cc_sources[0].plan_data);
+            cc_sources_remove(0);
+        }
+
+        // Complete motion of the other axes if the core dropped the last move.
+        if (ok && cc_mc_have_plan_data)
+        {
+            bool move = false;
+            float target[N_AXIS];
+            plan_line_data_t pl_data = cc_mc_active_plan_data;
+
+            memcpy(target, cc_mc_output_pos, sizeof(target));
+            for (uint_fast8_t idx = 0; idx < N_AXIS; idx++)
+            {
+                if (cc_is_aux_axis(idx) && target[idx] != cc_mc_input_pos[idx])
+                {
+                    target[idx] = cc_mc_input_pos[idx];
+                    move = true;
+                }
+            }
+
+            if (move)
+                cc_output_line(target, &pl_data);
+        }
+    }
+
+    // Used when compensation is not active.
+    static void cc_mc_pass_through(const float *target, plan_line_data_t *pl_data)
+    {
+        cc_mc_active = false;
+        cc_mc_pause_after_next_motion = false;
+        memcpy(cc_mc_input_pos, target, sizeof(cc_mc_input_pos));
+        memcpy(cc_mc_output_pos, target, sizeof(cc_mc_output_pos));
+        if (pl_data)
+            cc_carry_take(pl_data);
     }
 
     // Sync cc_mc_input_pos with the current parser position.
@@ -313,25 +540,25 @@ extern "C"
             mv.type = ((pl_data && pl_data->condition.rapid_motion) ? CC_MOT_RAPID : CC_MOT_LINE);
         }
 
-        cc_mc_input_pos[plane.axis_0] = xyz[plane.axis_0];
-        cc_mc_input_pos[plane.axis_1] = xyz[plane.axis_1];
-        cc_mc_input_pos[plane.axis_linear] = xyz[plane.axis_linear];
+        mv.sourceEnd = 1.0f;
+        for (uint_fast8_t idx = 0; idx < N_AXIS; idx++)
+        {
+            if (cc_is_aux_axis(idx) && xyz[idx] != cc_mc_input_pos[idx])
+                mv.hasAux = true;
+        }
+
+        memcpy(cc_mc_input_pos, xyz, sizeof(cc_mc_input_pos));
         return mv;
     }
 
     // replaces mc_line when cutter compensation is active. If compensation is not active, passes through to mc_line.
     status_code_t cc_mc_line_in(float *target, plan_line_data_t *pl_data)
     {
-        if ((cc_mc_have_plan_data = pl_data != NULL))
-            cc_mc_active_plan_data = *pl_data;
+        cc_sources_check_discard();
 
         if (cc.side == CComp_Off && cc_api_get_comp() == CC_COMP_OFF)
         {
-            cc_mc_active = false;
-            cc_mc_pause_after_next_motion = false;
-            cc_mc_input_pos[plane.axis_0] = target[plane.axis_0];
-            cc_mc_input_pos[plane.axis_1] = target[plane.axis_1];
-            cc_mc_input_pos[plane.axis_linear] = target[plane.axis_linear];
+            cc_mc_pass_through(target, pl_data);
             return core_mc_line(target, pl_data);
         }
         cc_mc_active = true;
@@ -356,10 +583,15 @@ extern "C"
             report_message(msg, Message_Info);
         }
 
+        if (pl_data && (mv.source = cc_source_add(target, pl_data)) == 0)
+            return Status_CutterCompInvalid;
+
         cc_status_code_t st = cc_api_process_move(&mv);
         if (st == cc_status_OK && turning_off)
         {
-            if ((st = cc_api_process_move(0)) == cc_status_OK)
+            st = cc_api_process_move(0);
+            cc_sources_finish(st == cc_status_OK);
+            if (st == cc_status_OK)
                 report_message("CC_Off", Message_Info);
         }
 
@@ -369,16 +601,11 @@ extern "C"
     // replaces mc_arc when cutter compensation is active. If compensation is not active, passes through to mc_arc.
     static status_code_t cc_mc_arc_in(float *target, plan_line_data_t *pl_data, float *position, float *offset, float radius, plane_t plane, int32_t turns)
     {
-        if ((cc_mc_have_plan_data = pl_data != NULL))
-            cc_mc_active_plan_data = *pl_data;
+        cc_sources_check_discard();
 
         if (cc.side == CComp_Off && cc_api_get_comp() == CC_COMP_OFF)
         {
-            cc_mc_active = false;
-            cc_mc_pause_after_next_motion = false;
-            cc_mc_input_pos[plane.axis_0] = target[plane.axis_0];
-            cc_mc_input_pos[plane.axis_1] = target[plane.axis_1];
-            cc_mc_input_pos[plane.axis_linear] = target[plane.axis_linear];
+            cc_mc_pass_through(target, pl_data);
             return core_mc_arc(target, pl_data, position, offset, radius, plane, turns);
         }
         cc_mc_active = true;
@@ -391,10 +618,14 @@ extern "C"
 
         move2d mv = cc_mc_to_move2d(cc, target, pl_data, position, offset, radius, turns, true);
 
+        if (pl_data && (mv.source = cc_source_add(target, pl_data)) == 0)
+            return Status_CutterCompInvalid;
+
         cc_status_code_t st = cc_api_process_move(&mv);
         if (st == cc_status_OK && turning_off)
         {
             st = cc_api_process_move(0);
+            cc_sources_finish(st == cc_status_OK);
         }
 
         return st == cc_status_OK ? Status_Handled : Status_CutterCompInvalid;
@@ -419,7 +650,7 @@ extern "C"
         //report_message("CC: cc_emit_via_mc", Message_Info);
         plan_line_data_t local_pl_data = {0};
         plan_line_data_t *pl_data = &local_pl_data;
-        float target[N_AXIS] = {0};
+        float target[N_AXIS];
         bool emitted_motion = false;
 
         if (!mv || !mv->valid)
@@ -431,8 +662,22 @@ extern "C"
             return true;
         }
 
+        const cc_source_t *source = cc_source_activate(mv->source);
+
         if (cc_mc_have_plan_data)
             local_pl_data = cc_mc_active_plan_data;
+
+        // The other axes follow the programmed move, and stay in place during moves inserted at corners.
+        memcpy(target, cc_mc_output_pos, sizeof(target));
+        if (source)
+        {
+            for (uint_fast8_t idx = 0; idx < N_AXIS; idx++)
+            {
+                if (cc_is_aux_axis(idx))
+                    target[idx] = mv->sourceEnd == 1.0f ? source->target[idx]
+                                                        : target[idx] + (source->target[idx] - target[idx]) * mv->sourceEnd;
+            }
+        }
 
         local_pl_data.feed_rate = mv->feed;
         local_pl_data.line_number = mv->lineNum;
@@ -444,7 +689,7 @@ extern "C"
             target[plane.axis_0] = mv->p_1.x;
             target[plane.axis_1] = mv->p_1.y;
             target[plane.axis_linear] = mv->z_1;
-            if (core_mc_line(target, pl_data) == Status_Aborted)
+            if (cc_output_line(target, pl_data) == Status_Aborted)
                 return false;
             emitted_motion = true;
         }
@@ -454,7 +699,8 @@ extern "C"
             target[plane.axis_1] = mv->p_1.y;
             target[plane.axis_linear] = mv->z_1;
 
-            float position[N_AXIS] = {0};
+            float position[N_AXIS];
+            memcpy(position, cc_mc_output_pos, sizeof(position));
             position[plane.axis_0] = mv->p_0.x;
             position[plane.axis_1] = mv->p_0.y;
             position[plane.axis_linear] = mv->z_0;
@@ -465,7 +711,11 @@ extern "C"
             offset[plane.axis_linear] = 0.0f;
 
             int32_t turns = (mv->arcDir == CC_ARC_CCW) ? 1 : -1;
-            if (core_mc_arc(target, pl_data, position, offset, mv->radius, plane, turns) == Status_Aborted)
+            cc_carry_take(pl_data);
+            status_code_t status = core_mc_arc(target, pl_data, position, offset, mv->radius, plane, turns);
+            cc_carry_add(pl_data); // Not taken if there was no motion.
+            memcpy(cc_mc_output_pos, target, sizeof(cc_mc_output_pos));
+            if (status == Status_Aborted)
                 return false;
             emitted_motion = true;
         }
@@ -612,11 +862,14 @@ extern "C"
         cutter_comp_apply_settings();
         cc.side = CComp_Off;
         cc_mc_reset_runtime_state(NULL);
+        cc_sources_discard = true;
         cc_mc_invalidate_modal_state();
     }
 
     FLASHMEM bool cc_enable(gc_ccomp_t *comp_data, plane_t cc_plane, coord_data_t *position)
     {
+        cc_sources_check_discard();
+
         memcpy(&cc, comp_data, sizeof(gc_ccomp_t));
 
         if (comp_data->side)
@@ -629,7 +882,7 @@ extern "C"
         }
         else
         {
-            cc_api_process_move(0);
+            cc_sources_finish(cc_api_process_move(0) == cc_status_OK);
             // Pause once here, right after the final compensated exit move is flushed, so a standalone
             // G40 cancel stops immediately rather than deferring to the next (uncompensated) line.
             if (sys.flags.single_block)

@@ -2541,13 +2541,13 @@ bool cc_process(cc_context *ctx)
         curOff.compMode = ctx->compMode;
 
         /*
-         * Z-only move.
+         * Z-only move, or a move of axes not known to the core only.
          *
          * Queue it behind the preceding XY move; cc_emit_pending_events_at
          * chains each queued Z target off the previous one, so multiple
          * pending Z moves (up to CC_PENDING_EVENT_CAP) are supported.
          */
-        if (!curOff.hasXY && curOff.hasZ)
+        if (!curOff.hasXY && (curOff.hasZ || curOff.hasAux))
         {
             if (ctx->havePrevMove)
             {
@@ -2892,7 +2892,7 @@ static inline bool cc_core_drain(void)
             float xyLength = out.type == CC_MOT_ARC
                                  ? fabsf(out.radius) * cc_arc_sweep_deg(&out) * (CC_PI / 180.0f)
                                  : cc_dist(out.p_0, out.p_1);
-            if (xyLength < CC_TOL && fabsf(out.z_1 - out.z_0) < CC_TOL)
+            if (xyLength < CC_TOL && fabsf(out.z_1 - out.z_0) < CC_TOL && !(out.hasAux && cc_is_line_like(&out)))
                 continue;
         }
 
@@ -3012,6 +3012,7 @@ static inline void cc_split_full_circle(const move2d *m, move2d halves[2])
     halves[0] = *m;
     halves[0].p_1 = opposite;
     halves[0].z_1 = zMid;
+    halves[0].sourceEnd = 0.5f * m->sourceEnd;
 
     halves[1] = *m;
     halves[1].p_0 = opposite;
@@ -3080,5 +3081,42 @@ cc_status_code_t cc_api_process_move(const move2d *move)
 void cc_api_drain_output(void)
 {
     cc_core_drain();
+}
+
+bool cc_api_source_is_held(uint8_t source)
+{
+    const cc_context *ctx = &g_core_ctx;
+    int i;
+
+    if (ctx->havePrevMove && ctx->prevOff.source == source)
+        return true;
+
+    for (i = 0; i < ctx->inCount; ++i)
+    {
+        if (ctx->input_buffer[(ctx->inHead + i) % CC_IN_CAP].source == source)
+            return true;
+    }
+
+    for (i = 0; i < (int)ctx->pendingEventCount; ++i)
+    {
+        if (ctx->pendingEvents[i].source == source)
+            return true;
+    }
+
+#if CC_ENABLE_LOOKAHEAD
+    for (i = 0; i < ctx->lookahead_count; ++i)
+    {
+        if (ctx->lookahead_buffer[i].valid && ctx->lookahead_buffer[i].source == source)
+            return true;
+    }
+#endif
+
+    for (i = 0; i < ctx->outCount; ++i)
+    {
+        if (ctx->output_buffer[(ctx->outHead + i) % CC_OUT_CAP].source == source)
+            return true;
+    }
+
+    return false;
 }
 #endif
