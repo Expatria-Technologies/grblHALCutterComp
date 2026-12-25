@@ -202,6 +202,9 @@ typedef struct
     float pause_after; // if -1 then feed hold. if > 0 then dwell for that many seconds. If 0 then no pause.
     bool valid;
     bool junctionOnly;
+    uint8_t source;    // Programmed move this element comes from, assigned by the host. 0 for moves inserted at corners.
+    float sourceEnd;   // Fraction of the programmed move that is completed at the end of this element.
+    bool hasAux;       // The programmed move also moves axes that are not known to the core, e.g. rotary axes.
 } move2d;
 
 vec2 cc_v2(float x, float y);
@@ -265,6 +268,9 @@ void cc_api_init(float radius, cc_units units, emit_move_cb emitCb, cc_msg_cb er
 // Returns an appropriate error code otherwise.
 cc_status_code_t cc_api_process_move(const move2d *move);
 void cc_api_drain_output(void);
+
+// Returns true while an element of the programmed move is still held by the core.
+bool cc_api_source_is_held(uint8_t source);
 
 // comp_side is CC_COMP_OFF=0, CC_COMP_LEFT=1, or CC_COMP_RIGHT=-1
 void cc_api_set_comp(comp_side side);
